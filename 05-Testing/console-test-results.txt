@@ -1,0 +1,4 @@
+Concurrent attempts: 50
+Accepted: 1
+Rejected: 49
+PASS: ownership, timeout, protected pending payment, wrong amount, verified success, duplicate response, failure, late contradictory response, and release.

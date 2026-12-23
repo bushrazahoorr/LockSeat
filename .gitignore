@@ -1,0 +1,7 @@
+.env
+*.exe
+*.db
+*.db-wal
+*.db-shm
+build/
+lockseat
