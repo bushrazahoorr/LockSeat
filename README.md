@@ -25,3 +25,7 @@ The report and SRS define the target web system, including cpp-httplib, sessions
 SQLite and actual JazzCash sandbox integration; implement and verify these before
 claiming they work. Never add merchant secrets to Git. A Figma URL, remote GitHub URL,
 and genuine account screenshots must be provided by the student.
+
+## Interactive Next.js cinema preview
+
+See the [3D design and previews](01-Figma-Screens/Studio/README.md) and [frontend setup](frontend/README.md). The Next.js application runs independently of the original C++ console prototype.
