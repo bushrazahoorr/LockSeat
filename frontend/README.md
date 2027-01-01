@@ -8,9 +8,9 @@ Run `bun install` and `bun run dev` from this folder. Open the local address sho
 
 - Choose a labeled seat, drag the room horizontally, use zoom and reset, or inspect the screen from that seat. Map mode works without WebGL.
 - A4, B1, C2 and D5 start booked. Charcoal seats marked with an X represent confirmed bookings. Gold marks your choice and your hold, violet marks another hold, and blue marks pending verification. B4 is awaiting payment. Only the Reserve button starts the 60-second hold.
-- Test competing sessions with a private browser window or open /seats?demo=1 for the conflict control. Use the monitor to reset the demo inventory.
+- Test competing sessions with a private browser window or open /seats?demo=1 for the conflict control. Reset is disabled on the normal database.
 - The screening, room dimensions, showtime and sound format are illustrative. Preview sightlines should be calibrated to the actual venue before use.
-- The store is process-local and resets on restart. Payment results are simulated. Restrict monitor and test routes, add real authentication, persistent transactional inventory and verified provider integration before deployment.
+- The built-in API uses [persistent SQLite storage](../05-Testing/Sprint-2-Database.md). Payment results are simulated. Restrict monitor and test routes and add authentication and provider verification before deployment.
 
 ## Screens Mapped
 | Route | Figma Reference | Purpose |
@@ -42,7 +42,7 @@ npm run dev
 Open http://localhost:3000.
 
 ## Connecting to the C++17 Backend
-Built-in Next.js API routes under `src/app/api/*` mirror the SRS contract and `04-Cpp-Project/SeatManager.hpp` using an in-memory async mutex. To point at the external C++17 HTTP backend later, set `NEXT_PUBLIC_API_BASE_URL` in `.env.local` (see `.env.example`).
+Built-in Next.js API routes under `src/app/api/*` use SQLite transactions. The C++17 prototype remains separate. To point at an external HTTP backend later, set `NEXT_PUBLIC_API_BASE_URL` in `.env.local` (see `.env.example`).
 
 ## Browser smoke test
 

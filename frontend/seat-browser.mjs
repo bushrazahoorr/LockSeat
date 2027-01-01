@@ -25,8 +25,21 @@ try{
  await p.mouse.move(x,y)
  await p.mouse.up()
  assert.equal(await pin('A2').getAttribute('aria-pressed'),'true','Returning drag changed selection')
- await p.mouse.click(x,y)
- await p.waitForTimeout(400)
+ // The camera interpolates after a drag. Sample the projected pin after it settles.
+ const point=await pin('D3').evaluate(async el=>{
+   let last=el.getBoundingClientRect(),stable=0
+   for(let i=0;i<120 && stable<4;i++){
+     await new Promise(resolve=>requestAnimationFrame(resolve))
+     const next=el.getBoundingClientRect()
+     stable=Math.hypot(next.x-last.x,next.y-last.y)<0.2?stable+1:0
+     last=next
+   }
+   const x=last.x+last.width/2,y=last.y-5
+   if(stable<4 || document.elementFromPoint(x,y)?.tagName!=='CANVAS')throw Error('D3 mesh target unavailable')
+   return {x,y}
+ })
+ await p.mouse.click(point.x,point.y)
+ await p.locator('[data-id="D3"][aria-pressed="true"]').waitFor({timeout:10000})
  assert.equal(await pin('D3').getAttribute('aria-pressed'),'true')
  console.log('mesh selected D3')
  await p.mouse.move(200,400);await p.mouse.down();await p.mouse.move(300,400,{steps:5});await p.mouse.up()
