@@ -1,5 +1,7 @@
 # LockSeat Sprint 2 verification
 
+This report records the frontend before database integration. See [Sprint 2 database verification](Sprint-2-Database.md) for current storage, reset behavior and restart tests. Processes sharing the same SQLite file now share inventory.
+
 ## Latest verification on 1 January 2027
 
 Use [the verified development server](http://127.0.0.1:3018/seats). Ports 3000, 3014 and 3015 were already occupied and returned inventory when checked. Each process has its own store. Use the same origin in two separate browser profiles to test competition.

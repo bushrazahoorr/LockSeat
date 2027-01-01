@@ -3,6 +3,10 @@
   "version": "1.0.0",
   "private": true,
   "scripts": {
+    "db:migrate": "node database/cli.mjs migrate",
+    "db:seed": "node database/cli.mjs seed",
+    "db:counts": "node database/cli.mjs counts",
+    "db:test": "node database/test.mjs",
     "dev": "next dev --turbopack",
     "build": "next build",
     "start": "next start",

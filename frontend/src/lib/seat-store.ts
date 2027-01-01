@@ -8,8 +8,6 @@ import {
   PaymentInitiateResponse,
   PaymentOutcome,
   PaymentStatusResponse,
-  SEAT_COLS,
-  SEAT_ROWS,
   SeatDTO,
   SeatState,
   SHOW_META,
@@ -18,47 +16,28 @@ import {
   TICKET_PRICE_PKR,
 } from "./types";
 
-/**
- * Async mutex mirroring std::mutex + std::lock_guard in 04-Cpp-Project/SeatManager.hpp.
- * Ensures check-and-update transitions execute atomically in a single critical section.
- */
-class AsyncMutex {
-  private locked = false;
-  private waiters: Array<() => void> = [];
+import type { DatabaseSync } from "node:sqlite";
+import { openDatabase, atomic } from "../../database/db.mjs";
+import { seedInventory, merchant as DEMO_MERCHANT_ID } from "../../database/seed.mjs";
 
-  async acquire(): Promise<() => void> {
-    if (!this.locked) {
-      this.locked = true;
-      return this.releaseFn();
-    }
-    await new Promise<void>((resolve) => this.waiters.push(resolve));
-    this.locked = true;
-    return this.releaseFn();
-  }
-
-  private releaseFn(): () => void {
-    let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const next = this.waiters.shift();
-      if (next) {
-        next();
-      } else {
-        this.locked = false;
-      }
-    };
-  }
-
-  async runExclusive<T>(fn: () => T | Promise<T>): Promise<T> {
-    const release = await this.acquire();
-    try {
-      return await fn();
-    } finally {
-      release();
-    }
-  }
+function ownerKey(session: string) {
+  return crypto.createHash("sha256").update(session).digest("hex");
 }
+
+const inventory = `
+  SELECT s.id, s.row, s.col, coalesce(r.state,'AVAILABLE') AS state,
+    r.user_id AS owner, r.id AS reservationId, r.expires_ms AS expiresAtMs,
+    p.transaction_ref AS transactionRef, p.booking_id AS bookingId
+  FROM Seats s LEFT JOIN Reservations r ON r.seat_id=s.id AND r.show_id=?
+    AND r.state IN ('LOCKED','PAYMENT_PENDING','BOOKED')
+  LEFT JOIN Payments p ON p.reservation_id=r.id`;
+
+const tickets = `
+  SELECT p.booking_id AS bookingId, r.seat_id AS seatId, r.user_id AS owner,
+    r.id AS reservationId, p.transaction_ref AS transactionRef, p.amount_paisa/100.0 AS amountPkr,
+    p.currency, 'JazzCash' AS method, s.cinema, ? AS showName, p.verified_at AS confirmedAt
+  FROM Payments p JOIN Reservations r ON p.reservation_id=r.id JOIN Shows s ON s.id=r.show_id
+  WHERE r.show_id=? AND r.state='BOOKED'`;
 
 interface InternalSeat {
   id: string;
@@ -91,26 +70,42 @@ interface InternalBooking extends BookingTicket {
   owner: string;
 }
 
-const DEMO_MERCHANT_ID = "MC-SANDBOX-LOCKSEAT";
 const MAX_LOGS = 80;
 
 class LockSeatStore {
-  private mutex = new AsyncMutex();
-  private seats = new Map<string, InternalSeat>();
-  private payments = new Map<string, InternalPayment>();
-  private bookings = new Map<string, InternalBooking>();
+  private connection?: DatabaseSync;
+  private get db(): DatabaseSync {
+    return this.connection ??= openDatabase();
+  }
+
+  private transaction<T>(work: () => T): T {
+    return atomic(this.db, work);
+  }
+
+  private seats(): InternalSeat[] {
+    return this.db.prepare(inventory + " ORDER BY s.row,s.col").all(SHOW_META.showId) as unknown as InternalSeat[];
+  }
+
+  private seat(id: string): InternalSeat | undefined {
+    return this.db.prepare(inventory + " WHERE s.id=?").get(SHOW_META.showId, id) as unknown as InternalSeat | undefined;
+  }
+
+  private payment(ref: string): InternalPayment | undefined {
+    return this.db.prepare(`
+      SELECT p.transaction_ref AS transactionRef, r.id AS reservationId, r.seat_id AS seatId,
+        r.user_id AS owner, p.amount_paisa AS amountPaisa, p.currency, p.status,
+        CASE p.status WHEN 'VERIFIED_SUCCESS' THEN 'SUCCESS' WHEN 'VERIFIED_FAILURE' THEN 'FAILURE' END AS terminalOutcome,
+        p.booking_id AS bookingId, p.created_at AS createdAt, p.verified_at AS verifiedAt,
+        p.merchant_ref AS merchantRef
+      FROM Payments p JOIN Reservations r ON r.id=p.reservation_id
+      WHERE p.transaction_ref=? AND r.show_id=?`).get(ref, SHOW_META.showId) as unknown as InternalPayment | undefined;
+  }
+
   private logs: OsLogEntry[] = [];
-  private seq = 1;
-  private txSeq = 1;
-  private bookingSeq = 1;
   private threadSeq = 101;
   private conflicts = 0;
   private totalRequests = 0;
   private activeThreads = 0;
-
-  constructor() {
-    this.seedInitialState();
-  }
 
   private nextThreadId(): number {
     const id = this.threadSeq++;
@@ -139,129 +134,17 @@ class LockSeatStore {
     }
   }
 
-  private seedInitialState(): void {
-    this.seats.clear();
-    this.payments.clear();
-    this.bookings.clear();
-    this.logs = [];
-    this.seq = 1;
-    this.txSeq = 1;
-    this.bookingSeq = 1;
-    this.threadSeq = 101;
-    this.conflicts = 0;
-    this.totalRequests = 0;
-    this.activeThreads = 0;
-
-    for (const row of SEAT_ROWS) {
-      for (const col of SEAT_COLS) {
-        const id = `${row}${col}`;
-        this.seats.set(id, {
-          id,
-          row,
-          col,
-          state: "AVAILABLE",
-          owner: null,
-          reservationId: null,
-          transactionRef: null,
-          bookingId: null,
-          expiresAtMs: null,
-        });
-      }
-    }
-
-    // Match Figma screens 02-04 initial showcase state:
-    // B4 is pending. Four demo tickets populate the 3D screening.
-    const b4 = this.seats.get("B4")!;
-    b4.state = "PAYMENT_PENDING";
-    b4.owner = "demo_owner_b4";
-    b4.reservationId = "R-000";
-    b4.transactionRef = "T-000";
-    this.payments.set("T-000", {
-      transactionRef: "T-000",
-      reservationId: "R-000",
-      seatId: "B4",
-      owner: "demo_owner_b4",
-      amountPaisa: TICKET_PRICE_PAISA,
-      currency: "PKR",
-      status: "PENDING",
-      terminalOutcome: null,
-      bookingId: null,
-      createdAt: new Date(Date.now() - 25_000).toISOString(),
-      verifiedAt: null,
-      merchantRef: DEMO_MERCHANT_ID,
-    });
-
-    const c2 = this.seats.get("C2")!;
-    c2.state = "BOOKED";
-    c2.owner = "demo_owner_c2";
-    c2.reservationId = "R-DEMO";
-    c2.transactionRef = "T-DEMO";
-    c2.bookingId = "LS-000";
-    this.bookings.set("LS-000", {
-      bookingId: "LS-000",
-      seatId: "C2",
-      owner: "demo_owner_c2",
-      reservationId: "R-DEMO",
-      transactionRef: "T-DEMO",
-      amountPkr: TICKET_PRICE_PKR,
-      currency: "PKR",
-      method: "JazzCash",
-      cinema: SHOW_META.cinema,
-      showName: SHOW_META.showName,
-      confirmedAt: new Date(Date.now() - 180_000).toISOString(),
-    });
-
-    for (const id of ["A4","B1","D5"]) {
-      const seat = this.seats.get(id)!
-      const bookingId = "LS-DEMO-"+id
-      const ticket = { ...this.bookings.get("LS-000")!, seatId:id, bookingId,
-        owner:"demo_owner_"+id, reservationId:"R-DEMO-"+id, transactionRef:"T-DEMO-"+id }
-      this.bookings.set(bookingId,ticket)
-      Object.assign(seat,{state:"BOOKED",owner:ticket.owner,bookingId,
-        reservationId:ticket.reservationId,transactionRef:ticket.transactionRef})
-    }
-
-    for(const seat of this.seats.values()){
-      if(seat.state==="BOOKED"||seat.state==="PAYMENT_PENDING"){
-        const booked=seat.state==="BOOKED"
-        this.pushLog(0,"Demo inventory / "+seat.id+(booked?" booked":" payment pending"),booked?"verified":"pending",{seatId:seat.id})
-      }
-    }
-  }
-
-  private expireSeat(seat: InternalSeat, nowMs: number): boolean {
-    if (
-      seat.state === "LOCKED" &&
-      seat.expiresAtMs !== null &&
-      nowMs >= seat.expiresAtMs
-    ) {
-      const expiredId = seat.id;
-      const expiredRes = seat.reservationId;
-      seat.state = "AVAILABLE";
-      seat.owner = null;
-      seat.reservationId = null;
-      seat.transactionRef = null;
-      seat.bookingId = null;
-      seat.expiresAtMs = null;
-      this.pushLog(
-        0,
-        `Expiry worker  hold ${expiredRes ?? ""} expired / ${expiredId} released`,
-        "released",
-        { seatId: expiredId }
-      );
-      return true;
-    }
-    return false;
-  }
-
   private sweepExpiredUnlocked(nowMs: number): void {
-    for (const seat of this.seats.values()) {
-      this.expireSeat(seat, nowMs);
+    const expired = this.db.prepare(`
+      UPDATE Reservations SET state='EXPIRED', expires_ms=NULL
+      WHERE state='LOCKED' AND expires_ms<=? RETURNING seat_id`).all(nowMs);
+    for (const {seat_id} of expired) {
+      this.pushLog(0, `Expired hold / ${seat_id} released`, "released", {seatId: String(seat_id)});
     }
   }
 
   private toDTO(seat: InternalSeat, sessionId: string, nowMs: number): SeatDTO {
-    const ownedByMe = seat.owner !== null && seat.owner === sessionId;
+    const ownedByMe = seat.owner !== null && seat.owner === ownerKey(sessionId);
     const remainingSeconds =
       seat.state === "LOCKED" && seat.expiresAtMs !== null
         ? Math.max(0, Math.ceil((seat.expiresAtMs - nowMs) / 1000))
@@ -285,12 +168,12 @@ class LockSeatStore {
     };
   }
 
-  private computeStatsUnlocked(): ShowStats {
+  private computeStatsUnlocked(rows = this.seats()): ShowStats {
     let available = 0;
     let held = 0;
     let pending = 0;
     let booked = 0;
-    for (const s of this.seats.values()) {
+    for (const s of rows) {
       if (s.state === "AVAILABLE") available++;
       else if (s.state === "LOCKED") held++;
       else if (s.state === "PAYMENT_PENDING") pending++;
@@ -298,7 +181,7 @@ class LockSeatStore {
     }
     return {
       ...SHOW_META,
-      total: this.seats.size,
+      total: rows.length,
       available,
       held,
       pending,
@@ -315,16 +198,17 @@ class LockSeatStore {
     stats: ShowStats;
     seats: SeatDTO[];
   }> {
-    return this.mutex.runExclusive(() => {
+    return this.transaction(() => {
       const nowMs = Date.now();
       this.sweepExpiredUnlocked(nowMs);
-      const seats = Array.from(this.seats.values()).map((s) =>
+      const rows = this.seats();
+      const seats = rows.map((s) =>
         this.toDTO(s, sessionId, nowMs)
       );
       return {
         serverTime: new Date(nowMs).toISOString(),
         sessionId,
-        stats: this.computeStatsUnlocked(),
+        stats: this.computeStatsUnlocked(rows),
         seats,
       };
     });
@@ -344,20 +228,20 @@ class LockSeatStore {
     this.activeThreads++;
 
     if (!options?.silentWaiting) {
-      this.pushLog(threadId, `Thread ${threadId}  mutex waiting`, "waiting", {
+      this.pushLog(threadId, `Thread ${threadId}  waiting for SQLite`, "waiting", {
         seatId,
       });
     }
 
     try {
-      return await this.mutex.runExclusive(() => {
+      return await this.transaction(() => {
         const nowMs = Date.now();
         this.sweepExpiredUnlocked(nowMs);
-        const seat = this.seats.get(seatId);
+        const seat = this.seat(seatId);
         if (!seat) {
           this.pushLog(
             threadId,
-            `Thread ${threadId}  mutex acquired / invalid seat ${seatId}`,
+            `Thread ${threadId}  SQLite transaction / invalid seat ${seatId}`,
             "conflict",
             { seatId, httpStatus: 400 }
           );
@@ -375,17 +259,17 @@ class LockSeatStore {
               ? `Seat ${seatId} is already booked.`
               : seat.state === "PAYMENT_PENDING"
                 ? `Seat ${seatId} has a payment pending verification.`
-                : seat.owner === sessionId
+                : seat.owner === ownerKey(sessionId)
                   ? `You already hold seat ${seatId}.`
                   : `Another user reserved ${seatId}.`;
 
           this.pushLog(
             threadId,
-            `Thread ${threadId}  mutex acquired / HTTP 409 conflict (${seatId})`,
+            `Thread ${threadId}  SQLite transaction / HTTP 409 conflict (${seatId})`,
             "conflict",
             { seatId, httpStatus: 409 }
           );
-          this.pushLog(threadId, `Thread ${threadId}  mutex released`, "released");
+          this.pushLog(threadId, `Thread ${threadId}  transaction complete`, "released");
 
           this.conflicts++;
           return {
@@ -396,27 +280,26 @@ class LockSeatStore {
           };
         }
 
-        const reservationId = `R-${String(this.seq++).padStart(3, "0")}`;
-        seat.state = "LOCKED";
-        seat.owner = sessionId;
-        seat.reservationId = reservationId;
-        seat.transactionRef = null;
-        seat.bookingId = null;
-        seat.expiresAtMs = nowMs + HOLD_DURATION_SECONDS * 1000;
+        const reservationId = "R-" + crypto.randomUUID();
+        const owner = ownerKey(sessionId);
+        const expiresAtMs = nowMs + HOLD_DURATION_SECONDS * 1000;
+        this.db.prepare("INSERT INTO Users(id,name,role) VALUES (?,'Guest','customer') ON CONFLICT(id) DO NOTHING").run(owner);
+        this.db.prepare(`INSERT INTO Reservations(id,user_id,show_id,seat_id,state,created_ms,expires_ms)
+          VALUES (?,?,?,?,'LOCKED',?,?)`).run(reservationId, owner, SHOW_META.showId, seatId, nowMs, expiresAtMs);
 
         this.pushLog(
           threadId,
-          `Thread ${threadId}  mutex acquired / ${seatId} held`,
+          `Thread ${threadId}  SQLite transaction / ${seatId} held`,
           "acquired",
           { seatId, httpStatus: 200 }
         );
-        this.pushLog(threadId, `Thread ${threadId}  mutex released`, "released");
+        this.pushLog(threadId, `Thread ${threadId}  transaction complete`, "released");
 
         return {
           ok: true as const,
-          seat: this.toDTO(seat, sessionId, nowMs),
+          seat: this.toDTO(this.seat(seatId)!, sessionId, nowMs),
           reservationId,
-          expiresAt: new Date(seat.expiresAtMs).toISOString(),
+          expiresAt: new Date(expiresAtMs).toISOString(),
         };
       });
     } finally {
@@ -436,10 +319,10 @@ class LockSeatStore {
     const threadId = this.nextThreadId();
     this.totalRequests++;
 
-    return this.mutex.runExclusive(() => {
+    return this.transaction(() => {
       const nowMs = Date.now();
       this.sweepExpiredUnlocked(nowMs);
-      const seat = this.seats.get(seatId);
+      const seat = this.seat(seatId);
       if (!seat) {
         return { ok: false as const, status: 404, error: `Seat ${seatId} not found.` };
       }
@@ -454,7 +337,7 @@ class LockSeatStore {
               : `Seat ${seatId} is not currently held.`,
         };
       }
-      if (seat.owner !== sessionId) {
+      if (seat.owner !== ownerKey(sessionId)) {
         this.pushLog(
           threadId,
           `Thread ${threadId}  release denied / ownership mismatch (${seatId})`,
@@ -476,20 +359,15 @@ class LockSeatStore {
         };
       }
 
-      seat.state = "AVAILABLE";
-      seat.owner = null;
-      seat.reservationId = null;
-      seat.transactionRef = null;
-      seat.bookingId = null;
-      seat.expiresAtMs = null;
-
+      this.db.prepare("UPDATE Reservations SET state='RELEASED', expires_ms=NULL WHERE id=? AND state='LOCKED'")
+        .run(seat.reservationId);
       this.pushLog(
         threadId,
-        `Thread ${threadId}  mutex acquired / ${seatId} released by owner`,
+        `Thread ${threadId}  SQLite transaction / ${seatId} released by owner`,
         "released",
         { seatId, httpStatus: 200 }
       );
-      return { ok: true as const, seat: this.toDTO(seat, sessionId, nowMs) };
+      return { ok: true as const, seat: this.toDTO(this.seat(seatId)!, sessionId, nowMs) };
     });
   }
 
@@ -506,14 +384,14 @@ class LockSeatStore {
     const threadId = this.nextThreadId();
     this.totalRequests++;
 
-    return this.mutex.runExclusive(() => {
+    return this.transaction(() => {
       const nowMs = Date.now();
       this.sweepExpiredUnlocked(nowMs);
-      const seat = this.seats.get(seatId);
+      const seat = this.seat(seatId);
       if (!seat) {
         return { ok: false as const, status: 404, error: `Seat ${seatId} not found.` };
       }
-      if (seat.owner !== sessionId) {
+      if (seat.owner !== ownerKey(sessionId)) {
         this.pushLog(
           threadId,
           `Thread ${threadId}  payment denied / not seat owner (${seatId})`,
@@ -537,7 +415,7 @@ class LockSeatStore {
 
       // Idempotent if already PAYMENT_PENDING for same owner
       if (seat.state === "PAYMENT_PENDING" && seat.transactionRef) {
-        const existing = this.payments.get(seat.transactionRef);
+        const existing = this.payment(seat.transactionRef);
         if (existing) {
           return {
             ok: true as const,
@@ -555,31 +433,15 @@ class LockSeatStore {
         };
       }
 
-      const transactionRef = `T-${String(this.txSeq++).padStart(3, "0")}`;
-      const payment: InternalPayment = {
-        transactionRef,
-        reservationId: seat.reservationId,
-        seatId: seat.id,
-        owner: sessionId,
-        amountPaisa: TICKET_PRICE_PAISA,
-        currency: "PKR",
-        status: "PENDING",
-        terminalOutcome: null,
-        bookingId: null,
-        createdAt: new Date(nowMs).toISOString(),
-        verifiedAt: null,
-        merchantRef: DEMO_MERCHANT_ID,
-      };
-      this.payments.set(transactionRef, payment);
-
-      // Protect seat from unpaid hold expiry while payment is pending (FR-11)
-      seat.state = "PAYMENT_PENDING";
-      seat.transactionRef = transactionRef;
-      seat.expiresAtMs = null;
+      const transactionRef = "T-" + crypto.randomUUID();
+      this.db.prepare(`INSERT INTO Payments(transaction_ref,reservation_id,amount_paisa,currency,
+        merchant_ref,created_at,status) VALUES (?,?,?,'PKR',?,?,'PENDING')`)
+        .run(transactionRef, seat.reservationId, TICKET_PRICE_PAISA, DEMO_MERCHANT_ID, new Date(nowMs).toISOString());
+      const payment = this.payment(transactionRef)!;
 
       this.pushLog(
         threadId,
-        `Payment  ${transactionRef} pending / mutex released`,
+        `Payment  ${transactionRef} pending / transaction complete`,
         "pending",
         { seatId: seat.id, httpStatus: 200 }
       );
@@ -642,8 +504,8 @@ class LockSeatStore {
     const threadId = this.nextThreadId();
     this.totalRequests++;
 
-    return this.mutex.runExclusive(() => {
-      const payment = this.payments.get(params.transactionRef);
+    return this.transaction(() => {
+      const payment = this.payment(params.transactionRef);
       if (!payment) {
         return {
           ok: false as const,
@@ -651,7 +513,7 @@ class LockSeatStore {
           error: `Transaction ${params.transactionRef} not found.`,
         };
       }
-      if (payment.owner !== params.sessionId) {
+      if (payment.owner !== ownerKey(params.sessionId)) {
         return {
           ok: false as const,
           status: 403,
@@ -682,7 +544,7 @@ class LockSeatStore {
         };
       }
 
-      const seat = this.seats.get(payment.seatId)!;
+      const seat = this.seat(payment.seatId)!;
 
       // FR-16: Duplicate / contradictory terminal response handling
       if (payment.terminalOutcome !== null) {
@@ -746,33 +608,13 @@ class LockSeatStore {
         };
       }
 
-      const nowIso = new Date().toISOString();
-      payment.verifiedAt = nowIso;
+      const success = params.outcome === "SUCCESS";
+      const bookingId = success ? "LS-" + crypto.randomUUID() : null;
+      this.db.prepare(`UPDATE Payments SET status=?, verified_at=?, booking_id=? WHERE transaction_ref=?`)
+        .run(success ? "VERIFIED_SUCCESS" : "VERIFIED_FAILURE", new Date().toISOString(), bookingId, payment.transactionRef);
+      const settled = this.payment(payment.transactionRef)!;
 
-      if (params.outcome === "SUCCESS") {
-        const bookingId = `LS-${String(this.bookingSeq++).padStart(3, "0")}`;
-        payment.status = "VERIFIED_SUCCESS";
-        payment.terminalOutcome = "SUCCESS";
-        payment.bookingId = bookingId;
-
-        seat.state = "BOOKED";
-        seat.bookingId = bookingId;
-        seat.expiresAtMs = null;
-
-        this.bookings.set(bookingId, {
-          bookingId,
-          seatId: seat.id,
-          owner: sessionIdSafe(payment.owner),
-          reservationId: payment.reservationId,
-          transactionRef: payment.transactionRef,
-          amountPkr: TICKET_PRICE_PKR,
-          currency: "PKR",
-          method: "JazzCash",
-          cinema: SHOW_META.cinema,
-          showName: SHOW_META.showName,
-          confirmedAt: nowIso,
-        });
-
+      if (success) {
         this.pushLog(
           threadId,
           `Verified success / ${seat.id} booked once (${bookingId})`,
@@ -782,22 +624,11 @@ class LockSeatStore {
 
         return {
           ok: true as const,
-          data: this.toPaymentStatus(payment, seat, {
+          data: this.toPaymentStatus(settled, seat, {
             message: `Payment verified and booking ${bookingId} confirmed.`,
           }),
         };
       }
-
-      // Definitive verified failure -> release seat atomically
-      payment.status = "VERIFIED_FAILURE";
-      payment.terminalOutcome = "FAILURE";
-
-      seat.state = "AVAILABLE";
-      seat.owner = null;
-      seat.reservationId = null;
-      seat.transactionRef = null;
-      seat.bookingId = null;
-      seat.expiresAtMs = null;
 
       this.pushLog(
         threadId,
@@ -808,7 +639,7 @@ class LockSeatStore {
 
       return {
         ok: true as const,
-        data: this.toPaymentStatus(payment, seat, {
+        data: this.toPaymentStatus(settled, seat, {
           message: `Verified payment failure. Seat ${seat.id} has been released.`,
         }),
       };
@@ -858,8 +689,8 @@ class LockSeatStore {
     | { ok: true; data: PaymentStatusResponse }
     | { ok: false; status: number; error: string }
   > {
-    return this.mutex.runExclusive(() => {
-      const payment = this.payments.get(transactionRef);
+    return this.transaction(() => {
+      const payment = this.payment(transactionRef);
       if (!payment) {
         return {
           ok: false as const,
@@ -867,14 +698,14 @@ class LockSeatStore {
           error: `Transaction ${transactionRef} not found.`,
         };
       }
-      if (payment.owner !== sessionId) {
+      if (payment.owner !== ownerKey(sessionId)) {
         return {
           ok: false as const,
           status: 403,
           error: "Unauthorised access to transaction status.",
         };
       }
-      const seat = this.seats.get(payment.seatId)!;
+      const seat = this.seat(payment.seatId)!;
       const msg =
         payment.status === "VERIFIED_SUCCESS"
           ? `Payment verified. Booking ${payment.bookingId} confirmed.`
@@ -895,12 +726,13 @@ class LockSeatStore {
     | { ok: true; booking: BookingTicket }
     | { ok: false; status: number; error: string }
   > {
-    return this.mutex.runExclusive(() => {
-      const b = this.bookings.get(bookingId);
+    return this.transaction(() => {
+      const b = this.db.prepare(tickets + " AND p.booking_id=?")
+        .get(SHOW_META.showName, SHOW_META.showId, bookingId) as unknown as InternalBooking | undefined;
       if (!b) {
         return { ok: false as const, status: 404, error: "Booking not found." };
       }
-      if (b.owner !== sessionId) {
+      if (b.owner !== ownerKey(sessionId)) {
         return {
           ok: false as const,
           status: 403,
@@ -913,26 +745,24 @@ class LockSeatStore {
   }
 
   async getMyLatestBooking(sessionId: string): Promise<BookingTicket | null> {
-    return this.mutex.runExclusive(() => {
-      const matches = Array.from(this.bookings.values()).filter(
-        (b) => b.owner === sessionId
-      );
-      if (matches.length === 0) return null;
-      const latest = matches[matches.length - 1];
+    return this.transaction(() => {
+      const latest = this.db.prepare(tickets + " AND r.user_id=? ORDER BY p.verified_at DESC, p.rowid DESC LIMIT 1")
+        .get(SHOW_META.showName, SHOW_META.showId, ownerKey(sessionId)) as unknown as InternalBooking | undefined;
+      if (!latest) return null;
       const { owner: _omit, ...publicTicket } = latest;
       return publicTicket;
     });
   }
 
   async getStats(): Promise<ShowStats> {
-    return this.mutex.runExclusive(() => {
+    return this.transaction(() => {
       this.sweepExpiredUnlocked(Date.now());
       return this.computeStatsUnlocked();
     });
   }
 
   async getLogs(): Promise<OsLogEntry[]> {
-    return this.mutex.runExclusive(() => [...this.logs]);
+    return [...this.logs];
   }
 
   async runConcurrencyTest(
@@ -940,13 +770,13 @@ class LockSeatStore {
     releaseAfterTest = true
   ): Promise<ConcurrencyTestResult> {
     // Pick an available seat if none supplied
-    const chosenSeatId = await this.mutex.runExclusive(() => {
+    const chosenSeatId = await this.transaction(() => {
       this.sweepExpiredUnlocked(Date.now());
       if (targetSeatId) {
-        const s = this.seats.get(targetSeatId.toUpperCase());
+        const s = this.seat(targetSeatId.toUpperCase());
         if (s && s.state === "AVAILABLE") return s.id;
       }
-      for (const s of this.seats.values()) {
+      for (const s of this.seats()) {
         if (s.state === "AVAILABLE") return s.id;
       }
       return "D5";
@@ -1032,14 +862,13 @@ class LockSeatStore {
   }
 
   async resetDemo(): Promise<void> {
-    await this.mutex.runExclusive(() => {
-      this.seedInitialState();
+    await this.transaction(() => {
+      this.db.exec("DELETE FROM Payments; DELETE FROM Reservations; DELETE FROM Users WHERE email IS NULL");
+      seedInventory(this.db);
+      this.logs = [];
+      this.totalRequests = this.conflicts = 0;
     });
   }
-}
-
-function sessionIdSafe(owner: string): string {
-  return owner;
 }
 
 const globalForStore = globalThis as unknown as {
