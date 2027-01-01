@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>LockSeat | Design review</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#0d0f12;color:#f4f3ef;font:15px system-ui}header{position:sticky;top:0;display:flex;align-items:center;flex-wrap:wrap;gap:12px;padding:14px 4%;background:#15181e;border-bottom:1px solid #36383d}strong{font-size:18px;margin-right:auto}select,a{border:1px solid #535761;padding:9px 14px;background:#15181e;color:inherit;font:inherit;border-radius:6px}a{background:#e5bc80;color:#211608;text-decoration:none}img{display:block;margin:24px auto;width:min(96%,1366px);height:auto}img.phone{width:min(96%,390px)}
+</style>
+<header><strong>LockSeat &nbsp; / &nbsp; Design review</strong>
+<select aria-label="Screen" id="route"></select>
+<select aria-label="Theme" id="theme"><option value="dark">Dark</option><option value="light">Light</option></select>
+<select aria-label="Viewport" id="size"><option value="">Desktop</option><option value="-mobile">Mobile</option></select>
+<a href="http://127.0.0.1:3014/seats">Open local app</a></header>
+<img alt="Selected LockSeat screen" id="screen">
+<script>
+const [route,theme,size]=document.querySelectorAll('select'),image=document.querySelector('img')
+for(const [key,label] of Object.entries({seats:'Seat selection',checkout:'Checkout',handoff:'Payment simulator',status:'Pending',ticket:'Ticket',failure:'Payment failure',monitor:'Monitor',map:'Seat map',sightline:'Sightline',hold:'Seat hold',mismatch:'Validation error'}))route.add(new Option(label,key))
+function render(){
+ const one=['map','sightline','hold','mismatch'].includes(route.value)
+ size.disabled=theme.disabled=one
+ if(one){size.value='-mobile';theme.value='dark'}
+ image.className=size.value?'phone':''
+ image.src=route.value+'-'+theme.value+size.value+'.png'
+ image.alt=route.selectedOptions[0].text
+}
+document.addEventListener('change',render)
+render()
+</script></html>
